@@ -24,6 +24,20 @@ API: http://localhost:8000
 
 Uses `tests/fixtures/config` (8 policy rules) and persistent `ACP_DATA_DIR` volume.
 
+### Service keys
+
+`POST /policy/evaluate` only answers authenticated callers. Without a keys file every evaluation is denied. For a local try-out, create `examples/minimal/keys/service_keys.yml` (ignored by git) with one key per caller, storing only the SHA-256 of each secret:
+
+```bash
+secret="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+mkdir -p examples/minimal/keys
+printf 'keys:\n  - key_id: local-agent2\n    key_version: 1\n    secret_sha256: %s\n    principal: agent2\n' \
+  "$(printf %s "$secret" | sha256sum | cut -d' ' -f1)" > examples/minimal/keys/service_keys.yml
+export ACP_SERVICE_KEY="acpk.local-agent2.$secret" ACP_SERVICE_KEY_VERSION=1
+```
+
+`agentctl` and the MCP git server read `ACP_SERVICE_KEY` and `ACP_SERVICE_KEY_VERSION`. With curl, send `Authorization: Bearer $ACP_SERVICE_KEY` and `X-ACP-Key-Version: 1`. `ACP_POLICY_ENFORCEMENT=shadow` logs the stricter policy decisions without enforcing them; leave it unset (enforce) outside a rollout.
+
 ## Option B — Native Python (repo root)
 
 ```bash

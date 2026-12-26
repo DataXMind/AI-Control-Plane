@@ -8,8 +8,13 @@ services:
     environment:
       ACP_CONFIG_DIR: /app/tests/fixtures/config
       ACP_DATA_DIR: /data/acp
+      # Callers of POST /policy/evaluate need a service key. Without this file
+      # every evaluation is denied (fail-closed). See README "Service keys".
+      ACP_SERVICE_KEYS_FILE: /run/acp-keys/service_keys.yml
+      ACP_POLICY_ENFORCEMENT: ${ACP_POLICY_ENFORCEMENT:-enforce}
     volumes:
       - acp-data:/data/acp
+      - ${ACP_KEYS_DIR:-./keys}:/run/acp-keys:ro
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
       interval: 10s
