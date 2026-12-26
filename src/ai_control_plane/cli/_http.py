@@ -27,7 +27,9 @@ def api_base_url() -> str:
 
 
 def _client_headers(agent_id: str | None = None) -> dict[str, str]:
-    headers: dict[str, str] = {}
+    from ai_control_plane.api.caller_auth import client_auth_headers
+
+    headers: dict[str, str] = client_auth_headers()
     if agent_id:
         headers["X-Agent-Id"] = agent_id
     return headers

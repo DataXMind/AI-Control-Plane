@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi.testclient import TestClient
 
 from ai_control_plane.api.server import create_app
+from tests.acp_auth import acp_headers
 
 
 def test_create_app_loads_policy_rules_from_config() -> None:
@@ -31,6 +32,7 @@ def test_policy_evaluate_backend_git_read_allowed() -> None:
     client = TestClient(create_app())
     response = client.post(
         "/policy/evaluate",
+        headers=acp_headers("agent2"),
         json={
             "agent_id": "agent2",
             "project_id": "rust-gateway",
@@ -48,6 +50,7 @@ def test_policy_evaluate_dot_notation_normalized_at_ingress() -> None:
     client = TestClient(create_app())
     response = client.post(
         "/policy/evaluate",
+        headers=acp_headers("agent2"),
         json={
             "agent_id": "agent2",
             "project_id": "rust-gateway",
@@ -63,6 +66,7 @@ def test_policy_evaluate_backend_k8s_apply_denied() -> None:
     client = TestClient(create_app())
     response = client.post(
         "/policy/evaluate",
+        headers=acp_headers("agent2"),
         json={
             "agent_id": "agent2",
             "project_id": "rust-gateway",
@@ -79,6 +83,7 @@ def test_policy_evaluate_unknown_agent_fail_closed() -> None:
     client = TestClient(create_app())
     response = client.post(
         "/policy/evaluate",
+        headers=acp_headers("unknown-agent"),
         json={
             "agent_id": "unknown-agent",
             "project_id": "rust-gateway",

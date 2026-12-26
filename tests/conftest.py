@@ -16,6 +16,19 @@ from ai_control_plane.core.policies import PolicyEngine
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "config"
 
 
+@pytest.fixture(autouse=True)
+def _acp_service_keys(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Path:
+    """Provision test service keys so /policy/evaluate can authenticate callers."""
+    from tests.acp_auth import write_service_keys
+
+    path = write_service_keys(tmp_path_factory.mktemp("acp-keys") / "service_keys.yml")
+    monkeypatch.setenv("ACP_SERVICE_KEYS_FILE", str(path))
+    return path
+
+
 @pytest.fixture
 def sample_project_config() -> ProjectConfig:
     """rust-gateway with infra, backend, and reviewer roles."""

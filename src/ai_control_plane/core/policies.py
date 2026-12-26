@@ -60,6 +60,71 @@ _DEFAULT_ABAC: list[PolicyRule] = [
 ]
 
 
+# Server-owned invariant (SACP step 0, fail-closed): these mutations never run
+# in production on an RBAC allow alone. Whatever policies.yml says, the
+# decision carries requires_approval=True and every PEP (gateway, MCP, CLI)
+# must hold the call until a human approves it.
+HIGH_RISK_PROD_ACTION_PATTERNS: tuple[str, ...] = (
+    "k8s_apply_*",
+    "k8s_delete_*",
+    "helm_upgrade_*",
+    "helm_uninstall_*",
+    "prod_deploy_*",
+    "db_prod_write",
+    "change_secrets",
+    "git_force_push",
+)
+
+DEFAULT_PROD_APPROVAL_POLICY_ID = "default-prod-approval"
+
+# Rollout control for the default-deny tightening (ADR-SACP-017). ``enforce``
+# is the default and the target. ``shadow`` evaluates both the tightened and
+# the legacy policy, returns the legacy decision when it is more permissive,
+# and records what enforce would have done. Shadow never touches caller
+# authentication, identity binding, reserved attributes or the kill switch.
+ENFORCEMENT_ENFORCE = "enforce"
+ENFORCEMENT_SHADOW = "shadow"
+ENFORCEMENT_MODES = frozenset({ENFORCEMENT_ENFORCE, ENFORCEMENT_SHADOW})
+
+
+def parse_enforcement_mode(value: str | None) -> tuple[str, bool]:
+    """Return (mode, valid). Absent means enforce; an unknown value is
+    reported invalid and resolves to enforce (fail-closed)."""
+    if value is None or not value.strip():
+        return ENFORCEMENT_ENFORCE, True
+    mode = value.strip().lower()
+    if mode in ENFORCEMENT_MODES:
+        return mode, True
+    return ENFORCEMENT_ENFORCE, False
+
+
+def _permissiveness(decision: PolicyDecision) -> int:
+    if not decision.allowed:
+        return 0
+    return 1 if decision.requires_approval else 2
+
+
+# Actions that write to a branch: a branch guardrail treats a missing branch
+# argument on these as a violation instead of skipping the check.
+BRANCH_WRITE_ACTIONS: tuple[str, ...] = ("git_push", "git_merge_*", "git_force_push")
+
+
+def is_production_context(context: dict[str, Any]) -> bool:
+    """Prod when the server says so or the action itself targets prod."""
+    action = str(context.get("action", ""))
+    return (
+        context.get("environment") == "prod"
+        or action.endswith("_prod")
+        or action.startswith("prod_")
+    )
+
+
+def is_high_risk_prod_action(action: str, context: dict[str, Any]) -> bool:
+    return is_production_context(context) and any(
+        _matches_pattern(action, pattern) for pattern in HIGH_RISK_PROD_ACTION_PATTERNS
+    )
+
+
 def _matches_pattern(value: str, pattern: str) -> bool:
     if pattern.endswith("*"):
         prefix = pattern[:-1]
@@ -286,9 +351,14 @@ class PolicyEngine:
         rules: list[PolicyRule],
         guardrail_evaluator: GuardrailEvaluator | None = None,
         kill_switch: KillSwitch | None = None,
+        enforcement: str = ENFORCEMENT_ENFORCE,
     ) -> None:
+        if enforcement not in ENFORCEMENT_MODES:
+            msg = f"unknown policy enforcement mode '{enforcement}'"
+            raise ValueError(msg)
         self._rules = rules
         self._kill_switch = kill_switch or KillSwitch()
+        self.enforcement = enforcement
         self._condition_evaluator = ConditionEvaluator()
         self._guardrails = guardrail_evaluator or GuardrailEvaluator(rules)
 
@@ -300,6 +370,35 @@ class PolicyEngine:
         project_id: str,
     ) -> PolicyDecision:
         """Evaluate whether *tool_name* is permitted for *identity*."""
+        strict = self._evaluate_core(identity, tool_name, args, project_id, strict=True)
+        if self.enforcement != ENFORCEMENT_SHADOW:
+            return strict
+        legacy = self._evaluate_core(identity, tool_name, args, project_id, strict=False)
+        if _permissiveness(legacy) <= _permissiveness(strict):
+            return strict
+        # Shadow: let the legacy outcome through, but keep what enforce would
+        # have returned so the server can audit it.
+        return legacy.model_copy(
+            update={
+                "shadow": {
+                    "allowed": strict.allowed,
+                    "requires_approval": strict.requires_approval,
+                    "reason": strict.reason,
+                    "policy_id": strict.policy_id,
+                    "evaluation_path": strict.evaluation_path,
+                },
+            },
+        )
+
+    def _evaluate_core(
+        self,
+        identity: AgentIdentity,
+        tool_name: str,
+        args: dict[str, Any],
+        project_id: str,
+        *,
+        strict: bool,
+    ) -> PolicyDecision:
         if identity.project_id != project_id:
             return PolicyDecision(
                 allowed=False,
@@ -320,34 +419,85 @@ class PolicyEngine:
                 evaluation_path="kill_switch",
             )
 
+        # Caller args first, server-owned attributes last: a key in ``args`` can
+        # never override identity, role or the action being evaluated (SACP
+        # step 0). ``environment`` has no permissive default: a missing value is
+        # treated as prod so an omitted attribute cannot skip a prod-only deny.
         context: dict[str, Any] = {
+            **args,
+            "path": args.get("path"),
+            "branch": args.get("branch"),
+            "data_category": args.get("data_category"),
+            "environment": args.get("environment", "prod"),
             "agent_id": identity.agent_id,
             "project_id": project_id,
             "role": identity.role,
             "action": tool_name,
             "tool_name": tool_name,
-            "environment": args.get(
-                "environment",
-                identity.jwt_claims.get("environment", "dev"),
-            ),
-            "path": args.get("path"),
-            "branch": args.get("branch"),
-            "data_category": args.get("data_category"),
-            **args,
         }
 
+        # Default deny: an action is allowed only when the role's RBAC
+        # allow-list names it. ABAC and guardrails can only narrow that.
         rbac_decision = self._evaluate_rbac(identity.role, tool_name)
         if rbac_decision is not None:
             return rbac_decision.model_copy(update={"evaluation_path": "rbac"})
 
+        if not strict:
+            return self._evaluate_legacy(tool_name, identity, args, context)
+
+        high_risk_prod = is_high_risk_prod_action(tool_name, context)
+
         abac_decision = self._evaluate_abac(tool_name, context)
-        if abac_decision is not None:
+        if abac_decision is not None and not abac_decision.allowed:
             return abac_decision.model_copy(update={"evaluation_path": "abac"})
 
-        guardrail_decision = self._evaluate_guardrails(tool_name, identity, args, context)
+        # Guardrails run even after an ABAC allow: an allow rule can never
+        # skip a plan, test or branch requirement.
+        guardrail_decision = self._evaluate_guardrails(
+            tool_name, identity, args, context, strict=True
+        )
         if guardrail_decision is not None:
             return guardrail_decision.model_copy(update={"evaluation_path": "guardrail"})
 
+        if abac_decision is not None:
+            if high_risk_prod and not abac_decision.requires_approval:
+                abac_decision = abac_decision.model_copy(update={"requires_approval": True})
+            return abac_decision.model_copy(update={"evaluation_path": "abac"})
+
+        if high_risk_prod:
+            return PolicyDecision(
+                allowed=True,
+                reason=f"production '{tool_name}' requires human approval",
+                requires_approval=True,
+                policy_id=DEFAULT_PROD_APPROVAL_POLICY_ID,
+                evaluation_path="approval",
+            )
+
+        return PolicyDecision(
+            allowed=True,
+            reason=f"allowed by rbac allow-list for role '{identity.role}'",
+            requires_approval=False,
+            evaluation_path="rbac_allow",
+        )
+
+    def _evaluate_legacy(
+        self,
+        tool_name: str,
+        identity: AgentIdentity,
+        args: dict[str, Any],
+        context: dict[str, Any],
+    ) -> PolicyDecision:
+        """Pre-ADR-SACP-017 order, kept only for shadow comparison: an ABAC
+        allow ends evaluation, guardrails match exact names and skip a missing
+        branch, and the end of the chain is default_allow."""
+        abac_decision = self._evaluate_abac(tool_name, context)
+        if abac_decision is not None:
+            return abac_decision.model_copy(update={"evaluation_path": "abac"})
+        guardrail_decision = self._evaluate_guardrails(
+            tool_name, identity, args, context, strict=False
+        )
+        if guardrail_decision is not None:
+            return guardrail_decision.model_copy(update={"evaluation_path": "guardrail"})
         return PolicyDecision(
             allowed=True,
             reason="action permitted",
@@ -462,6 +612,8 @@ class PolicyEngine:
         identity: AgentIdentity,
         args: dict[str, Any],
         context: dict[str, Any],
+        *,
+        strict: bool,
     ) -> PolicyDecision | None:
         guardrail_rules = [
             rule
@@ -472,7 +624,7 @@ class PolicyEngine:
         for rule in guardrail_rules:
             rule_actions = rule.conditions.get("actions", [])
             rule_roles = rule.conditions.get("roles", [])
-            if rule_actions and tool_name not in rule_actions:
+            if rule_actions and not self._guardrail_applies(tool_name, list(rule_actions), strict):
                 continue
             if rule_roles and identity.role not in rule_roles:
                 continue
@@ -500,7 +652,20 @@ class PolicyEngine:
                         )
 
             if check == "branch_allowed":
-                branch = str(args.get("branch", ""))
+                branch = str(args.get("branch", "") or "").strip()
+                if (
+                    strict
+                    and not branch
+                    and _matches_any_action(tool_name, list(BRANCH_WRITE_ACTIONS))
+                ):
+                    # Fail-closed: without a named branch the push lands on
+                    # whatever branch is checked out, possibly the default one.
+                    return PolicyDecision(
+                        allowed=False,
+                        reason="branch_required: name the target branch",
+                        requires_approval=False,
+                        policy_id=rule.name,
+                    )
                 if branch and not self._guardrails.check_branch_allowed(branch):
                     return PolicyDecision(
                         allowed=False,
@@ -510,6 +675,16 @@ class PolicyEngine:
                     )
 
         return None
+
+    @staticmethod
+    def _guardrail_applies(tool_name: str, rule_actions: list[str], strict: bool) -> bool:
+        if not strict:
+            return tool_name in rule_actions
+        # A guardrail on k8s.apply also covers k8s_apply_prod / k8s_apply_dev.
+        widened = rule_actions + [
+            "k8s_apply_*" for action in rule_actions if action == "k8s_apply"
+        ]
+        return _matches_any_action(tool_name, widened)
 
     @staticmethod
     def _task_from_args(
@@ -539,5 +714,13 @@ __all__ = [
     "ApprovalGate",
     "ConditionEvaluator",
     "GuardrailEvaluator",
+    "DEFAULT_PROD_APPROVAL_POLICY_ID",
+    "ENFORCEMENT_ENFORCE",
+    "ENFORCEMENT_MODES",
+    "ENFORCEMENT_SHADOW",
+    "HIGH_RISK_PROD_ACTION_PATTERNS",
     "PolicyEngine",
+    "is_high_risk_prod_action",
+    "is_production_context",
+    "parse_enforcement_mode",
 ]

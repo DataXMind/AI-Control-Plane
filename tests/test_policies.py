@@ -156,7 +156,7 @@ def test_evaluation_path_layers(
     backend_identity: AgentIdentity,
 ) -> None:
     allow = evaluate_tool(mock_policy_engine, backend_identity, "git_read")
-    assert allow.evaluation_path == "default_allow"
+    assert allow.evaluation_path == "rbac_allow"
 
     deny = evaluate_tool(mock_policy_engine, backend_identity, "k8s_apply_prod")
     assert deny.evaluation_path == "rbac"

@@ -11,6 +11,7 @@ from structlog.testing import capture_logs
 
 from ai_control_plane.config.loader import load_policies_from_dict
 from ai_control_plane.core.models import PolicyRule
+from tests.acp_auth import acp_headers
 
 
 def _evaluate(client: TestClient, agent_id: str, tool: str, role: str | None, **args):
@@ -22,7 +23,7 @@ def _evaluate(client: TestClient, agent_id: str, tool: str, role: str | None, **
     }
     if role is not None:
         body["role"] = role
-    return client.post("/policy/evaluate", json=body)
+    return client.post("/policy/evaluate", json=body, headers=acp_headers(agent_id))
 
 
 # ── A1 — client-supplied role must match the registry ────────────────────────
