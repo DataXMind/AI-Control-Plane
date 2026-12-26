@@ -13,6 +13,7 @@ from ai_control_plane.api import server as server_module
 from ai_control_plane.api.server import AppState, create_app
 from ai_control_plane.core.identity import JWTValidationError, encode_hs256_token
 from ai_control_plane.core.policies import ApprovalGate
+from tests.acp_auth import acp_headers
 
 
 @pytest.fixture
@@ -31,6 +32,7 @@ def test_policy_evaluate_invalid_body_fail_closed(client: TestClient) -> None:
 def test_policy_evaluate_unknown_agent_fail_closed(client: TestClient) -> None:
     response = client.post(
         "/policy/evaluate",
+        headers=acp_headers("no-such-agent"),
         json={
             "agent_id": "no-such-agent",
             "project_id": "rust-gateway",
@@ -46,6 +48,7 @@ def test_policy_evaluate_unknown_agent_fail_closed(client: TestClient) -> None:
 def test_policy_evaluate_agent_not_on_project(client: TestClient) -> None:
     response = client.post(
         "/policy/evaluate",
+        headers=acp_headers("agent2"),
         json={
             "agent_id": "agent2",
             "project_id": "unknown-project",
@@ -68,6 +71,7 @@ def test_policy_evaluate_timeout_fail_closed(monkeypatch: pytest.MonkeyPatch) ->
     client = TestClient(create_app())
     response = client.post(
         "/policy/evaluate",
+        headers=acp_headers("agent2"),
         json={
             "agent_id": "agent2",
             "project_id": "rust-gateway",
@@ -90,6 +94,7 @@ def test_policy_evaluate_engine_exception_fail_closed(monkeypatch: pytest.Monkey
     client = TestClient(app)
     response = client.post(
         "/policy/evaluate",
+        headers=acp_headers("agent2"),
         json={
             "agent_id": "agent2",
             "project_id": "rust-gateway",

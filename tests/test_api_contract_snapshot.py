@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from ai_control_plane.api.schemas import HealthResponse, PolicyEvalResponse
 from ai_control_plane.api.server import create_app
+from tests.acp_auth import acp_headers
 
 _HEALTH_FIELDS = frozenset(HealthResponse.model_fields.keys())
 _POLICY_EVAL_FIELDS = frozenset(PolicyEvalResponse.model_fields.keys())
@@ -23,6 +24,7 @@ def test_policy_evaluate_deny_schema_keys() -> None:
     client = TestClient(create_app())
     response = client.post(
         "/policy/evaluate",
+        headers=acp_headers("unknown-agent-xyz"),
         json={
             "agent_id": "unknown-agent-xyz",
             "project_id": "rust-gateway",

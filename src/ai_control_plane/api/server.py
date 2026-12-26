@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import os
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -19,6 +21,16 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.responses import Response
 
 from ai_control_plane.apex.pipeline import run_sapal_pipeline
+from ai_control_plane.api.caller_auth import (
+    CallerAuthError,
+    ServiceKey,
+    authenticate,
+    bind_subject,
+    default_service_keys_path,
+    load_service_keys,
+    sanitize_args,
+    server_attributes,
+)
 from ai_control_plane.api.schemas import (
     AgentQuotaStatus,
     ApprovalResolveRequest,
@@ -72,7 +84,12 @@ from ai_control_plane.core.models import (
     TaskState,
     TelemetryEvent,
 )
-from ai_control_plane.core.policies import ApprovalGate, PolicyEngine
+from ai_control_plane.core.policies import (
+    ENFORCEMENT_SHADOW,
+    ApprovalGate,
+    PolicyEngine,
+    parse_enforcement_mode,
+)
 from ai_control_plane.core.quota import (
     ProfileQuotaTracker,
     QuotaStore,
@@ -122,27 +139,42 @@ def _emit_policy_event(
     evaluation_path: str | None,
     policy_id: str | None = None,
     requires_approval: bool = False,
+    shadow: dict[str, Any] | None = None,
 ) -> None:
     """Append every policy decision to the hash-chained audit store.
 
     Fail-silent by contract (ARCHITECTURE § Telemetry): an emit failure must
     never alter or block the policy decision returned to the caller.
     """
+    payload: dict[str, Any] = {
+        "tool_name": tool_name,
+        "role": role,
+        "allowed": allowed,
+        "reason": reason,
+        "evaluation_path": evaluation_path,
+        "policy_id": policy_id,
+        "requires_approval": requires_approval,
+        "enforcement": acp.policy_engine.enforcement,
+        "policy_version": acp.policy_version,
+    }
+    if shadow is not None:
+        payload["shadow"] = {"would_" + key: value for key, value in shadow.items()}
+        logger.warning(
+            "policy_shadow_would_deny",
+            agent_id=agent_id,
+            project_id=project_id,
+            tool_name=tool_name,
+            policy_version=acp.policy_version,
+            shadow_policy_id=shadow.get("policy_id"),
+            shadow_reason=shadow.get("reason"),
+        )
     try:
         acp.telemetry_store.append(
             TelemetryEvent(
                 event_type="policy.evaluate",
                 agent_id=agent_id,
                 project_id=project_id,
-                payload={
-                    "tool_name": tool_name,
-                    "role": role,
-                    "allowed": allowed,
-                    "reason": reason,
-                    "evaluation_path": evaluation_path,
-                    "policy_id": policy_id,
-                    "requires_approval": requires_approval,
-                },
+                payload=payload,
             ),
         )
     except Exception:  # noqa: BLE001 — audit emit is best-effort, never fatal
@@ -181,6 +213,34 @@ class AppState:
     telemetry_store: TelemetryStore = field(default_factory=create_telemetry_store)
     jwt_validator: TokenValidator = field(default_factory=create_jwt_validator)
     sapal_last_result: dict[str, Any] | None = None
+    #: None = not loaded yet; loaded lazily so a missing file denies instead of crashing boot.
+    service_keys: dict[str, ServiceKey] | None = None
+    #: Content hash of the policies.yml the engine was built from (audit).
+    policy_version: str = ""
+
+
+def policy_enforcement_from_env() -> str:
+    """ACP_POLICY_ENFORCEMENT: ``enforce`` (default) or ``shadow``.
+
+    An unknown value resolves to enforce, so a typo can never loosen policy.
+    """
+    raw = os.environ.get("ACP_POLICY_ENFORCEMENT")
+    mode, valid = parse_enforcement_mode(raw)
+    if not valid:
+        logger.error("policy_enforcement_invalid", value=raw, resolved=mode)
+    if mode == ENFORCEMENT_SHADOW:
+        logger.warning(
+            "policy_enforcement_shadow",
+            detail="default-deny tightening is logged, not enforced; caller auth stays enforced",
+        )
+    return mode
+
+
+def policy_version_of(path: Any) -> str:
+    try:
+        return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    except OSError:
+        return "unknown"
 
 
 def _load_policy_rules() -> list[PolicyRule]:
@@ -195,7 +255,11 @@ def build_policy_engine() -> PolicyEngine:
     all_rules = _load_policy_rules()
     kill_switch = load_kill_switch(policies_path)
     logger.info("policy_rules_loaded", count=len(all_rules))
-    return PolicyEngine(rules=all_rules, kill_switch=kill_switch)
+    return PolicyEngine(
+        rules=all_rules,
+        kill_switch=kill_switch,
+        enforcement=policy_enforcement_from_env(),
+    )
 
 
 def _validate_agent_model_profiles(
@@ -236,7 +300,12 @@ def build_default_app_state() -> AppState:
         raise ConfigError("no projects loaded from projects.yml")
 
     return AppState(
-        policy_engine=PolicyEngine(rules=all_rules, kill_switch=kill_switch),
+        policy_engine=PolicyEngine(
+            rules=all_rules,
+            kill_switch=kill_switch,
+            enforcement=policy_enforcement_from_env(),
+        ),
+        policy_version=policy_version_of(policies_path),
         approval_gate=ApprovalGate(),
         quota_store=quota_store,
         quota_tracker=QuotaTracker(quota_store, agent_limits),
@@ -400,7 +469,44 @@ def create_app(state: AppState | None = None) -> FastAPI:
         start = time.perf_counter()
         acp: AppState = request.app.state.acp
 
-        role = _resolve_role(body.agent_id, body.role, acp.agent_registry)
+        # ── SACP step 0: authenticate the caller, bind the subject, own the
+        # attributes. Any failure is a deny (401 for auth, 403 for binding).
+        try:
+            if acp.service_keys is None:
+                acp.service_keys = load_service_keys(default_service_keys_path(get_config_dir()))
+            principal = authenticate(
+                request.headers.get("authorization"),
+                request.headers.get("x-acp-key-version"),
+                acp.service_keys,
+            )
+            subject = bind_subject(principal, body.agent_id, body.role, body.project_id)
+            safe_args = sanitize_args(body.args)
+        except CallerAuthError as exc:
+            latency_ms = (time.perf_counter() - start) * 1000.0
+            _emit_policy_event(
+                acp,
+                agent_id=body.agent_id,
+                project_id=body.project_id,
+                tool_name=body.tool_name,
+                role=body.role,
+                allowed=False,
+                reason=exc.reason,
+                evaluation_path="caller_auth",
+            )
+            status = 401 if exc.reason.startswith("caller_") else 403
+            return JSONResponse(
+                status_code=status,
+                content=_deny_response(exc.reason, latency_ms=latency_ms).model_dump(mode="json"),
+            )
+        safe_args.update(server_attributes())
+        body = body.model_copy(update={"args": safe_args, "role": subject.role})
+
+        if subject.delegated:
+            # Delegated subjects (tenant keys evaluated by the gateway) are not
+            # registry agents; their role comes from the key's grant.
+            role: str | None = subject.role
+        else:
+            role = _resolve_role(body.agent_id, body.role, acp.agent_registry)
         if role is None:
             latency_ms = (time.perf_counter() - start) * 1000.0
             if body.role is not None and body.agent_id in acp.agent_registry:
@@ -422,7 +528,9 @@ def create_app(state: AppState | None = None) -> FastAPI:
             )
             return _deny_response(reason, latency_ms=latency_ms)
 
-        if not _agent_allowed_for_project(body.agent_id, body.project_id, acp.agent_registry):
+        if not subject.delegated and not _agent_allowed_for_project(
+            body.agent_id, body.project_id, acp.agent_registry
+        ):
             latency_ms = (time.perf_counter() - start) * 1000.0
             reason = (
                 f"agent '{body.agent_id}' not authorized "
@@ -444,7 +552,8 @@ def create_app(state: AppState | None = None) -> FastAPI:
             agent_id=body.agent_id,
             project_id=body.project_id,
             role=role,
-            jwt_claims=dict(body.args.get("jwt_claims", {})),
+            # Unverified claims from the body are never policy input (step 0).
+            jwt_claims={},
             did=None,
         )
 
@@ -500,6 +609,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
             evaluation_path=decision.evaluation_path,
             policy_id=decision.policy_id,
             requires_approval=decision.requires_approval,
+            shadow=decision.shadow,
         )
         return PolicyEvalResponse(
             allowed=decision.allowed,

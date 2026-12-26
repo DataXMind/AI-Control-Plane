@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 import ai_control_plane.core.registry
 import ai_control_plane.core.telemetry
 from ai_control_plane.core.identity import encode_hs256_token
+from tests.acp_auth import acp_headers
 
 pytestmark = pytest.mark.smoke
 
@@ -40,6 +41,7 @@ def test_smk03_policy_allow_critical_path(client: TestClient) -> None:
     """SMK-03: Policy evaluate allows backend git_read (core governance path)."""
     response = client.post(
         "/policy/evaluate",
+        headers=acp_headers("agent2"),
         json={
             "agent_id": "agent2",
             "project_id": "rust-gateway",
@@ -55,6 +57,7 @@ def test_smk04_policy_deny_fail_closed(client: TestClient) -> None:
     """SMK-04: Unknown agent is denied with explicit reason (fail-closed)."""
     response = client.post(
         "/policy/evaluate",
+        headers=acp_headers("unknown-agent-xyz"),
         json={
             "agent_id": "unknown-agent-xyz",
             "project_id": "rust-gateway",

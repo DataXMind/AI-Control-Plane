@@ -16,6 +16,7 @@ from ai_control_plane.config.loader import (
 )
 from ai_control_plane.core.models import KillSwitch
 from ai_control_plane.core.policies import PolicyEngine
+from tests.acp_auth import acp_headers
 
 from .conftest import FIXTURES_DIR, evaluate_tool
 
@@ -68,6 +69,7 @@ def test_policy_evaluate_blocked_by_kill_switch() -> None:
     client = TestClient(create_app(state=state))
     response = client.post(
         "/policy/evaluate",
+        headers=acp_headers("agent2"),
         json={
             "agent_id": "agent2",
             "project_id": "rust-gateway",

@@ -274,9 +274,21 @@ def test_policy_engine_guardrail_checks_via_evaluate(
         engine,
         infra_identity,
         "git_push",
-        {"changed_paths": ["src/main.rs"], "tests_passed": True},
+        {"changed_paths": ["src/main.rs"], "tests_passed": True, "branch": "feature/x"},
     )
     assert allow_tests.allowed is True
+
+    # Default deny: a push with no named branch would land on the checked-out
+    # branch, so the branch guardrail treats the missing argument as a violation.
+    deny_no_branch = evaluate_tool(
+        engine,
+        infra_identity,
+        "git_push",
+        {"changed_paths": ["src/main.rs"], "tests_passed": True},
+    )
+    assert deny_no_branch.allowed is False
+    assert deny_no_branch.policy_id == "block-main"
+    assert deny_no_branch.reason.startswith("branch_required")
 
     deny_branch = evaluate_tool(
         engine,

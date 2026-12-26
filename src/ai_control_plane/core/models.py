@@ -109,7 +109,10 @@ class PolicyDecision(BaseModel):
     reason: str
     requires_approval: bool
     policy_id: Optional[str] = None  # noqa: UP045
-    evaluation_path: Optional[str] = None  # noqa: UP045 — rbac | abac | guardrail | kill_switch | identity | default_allow
+    evaluation_path: Optional[str] = None  # noqa: UP045 — rbac | abac | guardrail | kill_switch | identity | approval | rbac_allow
+    #: Set only in shadow enforcement: what enforce mode would have returned
+    #: when it is stricter than the decision actually given (ADR-SACP-017).
+    shadow: Optional[dict[str, Any]] = None  # noqa: UP045
 
 
 class AgentIdentity(BaseModel):

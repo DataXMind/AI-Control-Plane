@@ -97,3 +97,4 @@ credentials.json
 # INTERNAL — never publish (repo is public since PB-12 flip). File itself carries
 # the same instruction: STATE/ACP_MOAT_STRATEGY.md, "KHONG publish len repo public."
 STATE/ACP_MOAT_STRATEGY.md
+examples/minimal/keys/

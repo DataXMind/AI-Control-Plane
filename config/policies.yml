@@ -65,6 +65,13 @@ rbac:
         - quota.override
 
 # ── ABAC — attribute-based rules (environment, data class, role) ─────────────
+# Decision model (ADR-SACP-017): default deny. An action runs only when the
+# role's RBAC allow-list names it; ABAC and guardrails can only narrow that.
+# High-risk mutations in production (k8s apply/delete, helm upgrade, prod deploy,
+# prod DB writes, secret changes, force push) always return requires_approval,
+# set by the engine itself, not by this file. approval_status is server-owned:
+# callers can no longer send it, so Deny-prod-k8s below only fires once an
+# approval service sets it server-side.
 abac:
   rules:
     - id: Deny-prod-k8s

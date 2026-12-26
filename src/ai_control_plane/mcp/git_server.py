@@ -16,6 +16,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from ai_control_plane.api.caller_auth import client_auth_headers
 from ai_control_plane.api.schemas import PolicyEvalRequest, PolicyEvalResponse
 from ai_control_plane.core.models import (
     AgentIdentity,
@@ -421,6 +422,7 @@ class GitMcpServer:
             response = await self._policy_client.post(
                 POLICY_EVAL_PATH,
                 json=payload.model_dump(mode="json"),
+                headers=client_auth_headers(),
                 timeout=POLICY_TIMEOUT_SECONDS,
             )
         except (httpx.TimeoutException, httpx.RequestError) as exc:

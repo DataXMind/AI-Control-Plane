@@ -14,6 +14,7 @@ from ai_control_plane.api.server import create_app
 from ai_control_plane.config.loader import load_policies
 from ai_control_plane.core.models import AgentIdentity
 from ai_control_plane.core.policies import PolicyEngine
+from tests.acp_auth import acp_headers
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SHIPPED_CONFIG_DIR = REPO_ROOT / "config"
@@ -68,6 +69,7 @@ def test_shipped_policy_evaluate_dot_notation(shipped_acp_config: Path) -> None:
     client = TestClient(create_app())
     response = client.post(
         "/policy/evaluate",
+        headers=acp_headers("agent2"),
         json={
             "agent_id": "agent2",
             "project_id": "rust-gateway",

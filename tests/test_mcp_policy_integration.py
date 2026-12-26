@@ -10,6 +10,7 @@ from httpx import ASGITransport
 
 from ai_control_plane.core.models import AgentIdentity, McpError
 from ai_control_plane.mcp.git_server import GitMcpServer, McpToolError
+from tests.acp_auth import acp_headers
 
 
 class RecordingForwarder:
@@ -19,6 +20,14 @@ class RecordingForwarder:
     async def call_tool(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         self.calls.append((tool_name, args))
         return {"content": [{"type": "text", "text": "ok"}]}
+
+
+@pytest.fixture(autouse=True)
+def _mcp_service_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The MCP server authenticates to /policy/evaluate with its own service key."""
+    headers = acp_headers("agent2")
+    monkeypatch.setenv("ACP_SERVICE_KEY", headers["Authorization"].removeprefix("Bearer "))
+    monkeypatch.setenv("ACP_SERVICE_KEY_VERSION", headers["X-ACP-Key-Version"])
 
 
 @pytest.fixture
@@ -74,5 +83,6 @@ async def test_mcp_git_push_denied_for_backend_via_real_policy(
             await server.handle_tool_call("k8s_apply_prod", {}, backend_mcp_identity)
 
     assert exc_info.value.error.code == -32603
+    assert not str(exc_info.value.error.message).startswith("caller_")
     assert isinstance(exc_info.value.error, McpError)
     assert forwarder.calls == []
